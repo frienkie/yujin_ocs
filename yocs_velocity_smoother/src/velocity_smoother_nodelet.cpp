@@ -42,6 +42,7 @@ namespace yocs_velocity_smoother {
 VelocitySmoother::VelocitySmoother(const std::string &name)
 : name(name)
 , quiet(false)
+, proportional_constraint(true)
 , shutdown_req(false)
 , input_active(false)
 , pr_next(0)
@@ -51,8 +52,9 @@ VelocitySmoother::VelocitySmoother(const std::string &name)
 
 void VelocitySmoother::reconfigCB(yocs_velocity_smoother::paramsConfig &config, uint32_t level)
 {
-  ROS_INFO("Reconfigure request : %f %f %f %f %f",
-           config.speed_lim_v, config.speed_lim_w, config.accel_lim_v, config.accel_lim_w, config.decel_factor);
+  ROS_INFO("Reconfigure request : %f %f %f %f %f %s",
+           config.speed_lim_v, config.speed_lim_w, config.accel_lim_v, config.accel_lim_w, config.decel_factor,
+           config.proportional_constraint ? "true" : "false");
 
   locker.lock();
   speed_lim_v  = config.speed_lim_v;
@@ -62,6 +64,7 @@ void VelocitySmoother::reconfigCB(yocs_velocity_smoother::paramsConfig &config, 
   decel_factor = config.decel_factor;
   decel_lim_v  = decel_factor*accel_lim_v;
   decel_lim_w  = decel_factor*accel_lim_w;
+  proportional_constraint = config.proportional_constraint;
   locker.unlock();
 }
 
@@ -133,6 +136,7 @@ void VelocitySmoother::spin()
     double decel_factor(decel_factor);
     double decel_lim_v_(decel_lim_v);
     double decel_lim_w_(decel_lim_w);
+    bool proportional_constraint_(proportional_constraint);
     locker.unlock();
     
     if ((input_active == true) && (cb_avg_time > 0.0) &&
@@ -204,7 +208,7 @@ void VelocitySmoother::spin()
       }
       else
       {
-        max_v_inc = ((v_inc*target_vel.linear.x > 0.0)?accel_lim_v:decel_lim_v_)*period;
+        max_v_inc = ((v_inc*target_vel.linear.x > 0.0)?accel_lim_v_:decel_lim_v_)*period;
       }
 
       w_inc = target_vel.angular.z - last_cmd_vel.angular.z;
@@ -218,27 +222,30 @@ void VelocitySmoother::spin()
         max_w_inc = ((w_inc*target_vel.angular.z > 0.0)?accel_lim_w_:decel_lim_w_)*period;
       }
 
-      // Calculate and normalise vectors A (desired velocity increment) and B (maximum velocity increment),
-      // where v acts as coordinate x and w as coordinate y; the sign of the angle from A to B determines
-      // which velocity (v or w) must be overconstrained to keep the direction provided as command
-      double MA = sqrt(    v_inc *     v_inc +     w_inc *     w_inc);
-      double MB = sqrt(max_v_inc * max_v_inc + max_w_inc * max_w_inc);
-
-      double Av = std::abs(v_inc) / MA;
-      double Aw = std::abs(w_inc) / MA;
-      double Bv = max_v_inc / MB;
-      double Bw = max_w_inc / MB;
-      double theta = atan2(Bw, Bv) - atan2(Aw, Av);
-
-      if (theta < 0)
+      if (proportional_constraint_)
       {
-        // overconstrain linear velocity
-        max_v_inc = (max_w_inc*std::abs(v_inc))/std::abs(w_inc);
-      }
-      else
-      {
-        // overconstrain angular velocity
-        max_w_inc = (max_v_inc*std::abs(w_inc))/std::abs(v_inc);
+        // Calculate and normalise vectors A (desired velocity increment) and B (maximum velocity increment),
+        // where v acts as coordinate x and w as coordinate y; the sign of the angle from A to B determines
+        // which velocity (v or w) must be overconstrained to keep the direction provided as command
+        double MA = sqrt(    v_inc *     v_inc +     w_inc *     w_inc);
+        double MB = sqrt(max_v_inc * max_v_inc + max_w_inc * max_w_inc);
+
+        double Av = std::abs(v_inc) / MA;
+        double Aw = std::abs(w_inc) / MA;
+        double Bv = max_v_inc / MB;
+        double Bw = max_w_inc / MB;
+        double theta = atan2(Bw, Bv) - atan2(Aw, Av);
+
+        if (theta < 0)
+        {
+          // overconstrain linear velocity
+          max_v_inc = (max_w_inc*std::abs(v_inc))/std::abs(w_inc);
+        }
+        else
+        {
+          // overconstrain angular velocity
+          max_w_inc = (max_v_inc*std::abs(w_inc))/std::abs(v_inc);
+        }
       }
 
       if (std::abs(v_inc) > max_v_inc)
@@ -284,6 +291,7 @@ bool VelocitySmoother::init(ros::NodeHandle& nh)
   nh.param("frequency",      frequency,     20.0);
   nh.param("quiet",          quiet,         quiet);
   nh.param("decel_factor",   decel_factor,   1.0);
+  nh.param("proportional_constraint", proportional_constraint, true);
   nh.param("robot_feedback", feedback, (int)NONE);
 
   if ((int(feedback) < NONE) || (int(feedback) > COMMANDS))
